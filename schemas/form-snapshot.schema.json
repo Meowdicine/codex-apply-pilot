@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Meowdicine/codex-apply-pilot/schemas/form-snapshot.schema.json",
+  "title": "Apply Pilot observed structured form snapshot",
+  "type": "object",
+  "required": ["schemaVersion", "applicationId", "candidateId", "answerSnapshotSha256", "fields", "attachments"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "applicationId": { "type": "string", "minLength": 8 },
+    "candidateId": { "$ref": "#/$defs/sha256" },
+    "answerSnapshotSha256": { "$ref": "#/$defs/sha256" },
+    "fields": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["semanticKey", "promptSha256", "valueSha256"],
+        "properties": {
+          "semanticKey": { "type": "string", "minLength": 1 },
+          "promptSha256": { "$ref": "#/$defs/sha256" },
+          "portalQuestionId": { "type": ["string", "null"] },
+          "valueSha256": { "$ref": "#/$defs/sha256" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "attachments": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["kind", "logicalName", "contentSha256"],
+        "properties": {
+          "kind": { "enum": ["resume", "cover-letter", "transcript", "other"] },
+          "logicalName": { "type": "string", "minLength": 1 },
+          "contentSha256": { "$ref": "#/$defs/sha256" }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "$defs": { "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+  "additionalProperties": false
+}

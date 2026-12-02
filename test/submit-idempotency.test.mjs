@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { buildSubmitReviewManifest, createApplication } from '../scripts/lib/state.mjs';
+import { submissionReceiptBinding } from '../scripts/lib/review-evidence.mjs';
 import {
   SHA_C,
   advanceFullAutoToSubmitAuthorized,
   advanceSemiAutoToSubmitReview,
-  applyEvent
+  applyEvent,
+  confirmReview
 } from './helpers.mjs';
 
 function create(mode = 'semi-auto') {
@@ -29,7 +31,12 @@ function create(mode = 'semi-auto') {
 function authorizeSemiAutoSubmit() {
   const review = advanceSemiAutoToSubmitReview(create());
   const manifest = buildSubmitReviewManifest(review, { expiresInMinutes: 10 });
-  return applyEvent(review, 'SUBMIT_APPROVED', { manifest }, { actor: 'user' });
+  return applyEvent(review, 'SUBMIT_APPROVED', { manifest, confirmation: confirmReview(manifest) }, { actor: 'user' });
+}
+
+function officialReceipt(application) {
+  return { schemaVersion: 1, ...submissionReceiptBinding(application), kind: 'portal-confirmation',
+    sourceHost: 'jobs.example.test', observedAt: new Date().toISOString(), evidenceSha256: SHA_C, verifiedBy: 'user' };
 }
 
 test('submit intent consumes final-click authority before the click', () => {
@@ -116,10 +123,12 @@ test('ambiguous post-click state is terminal and can only reconcile official suc
   );
 
   const reconciled = applyEvent(current, 'OFFICIAL_SUCCESS_RECONCILE', {
-    officialReceiptVerified: true
+    receipt: officialReceipt(current)
   });
   assert.equal(reconciled.state, 'submitted-verified');
   assert.equal(reconciled.submitAttemptCount, 1);
+  assert.equal(reconciled.officialReceipt.submitIntentSha256, submissionReceiptBinding(current).submitIntentSha256);
+  assert.throws(() => applyEvent(reconciled, 'REOPEN_REVIEW'), /终态/);
 });
 
 test('official success is terminal and cannot consume another click', () => {
@@ -129,9 +138,16 @@ test('official success is terminal and cannot consume another click', () => {
     resumeVersionSha: authorized.resumeVersionSha,
     formSnapshotSha: authorized.formSnapshotSha
   });
-  current = applyEvent(current, 'OFFICIAL_SUCCESS', { officialReceiptVerified: true });
+  assert.throws(() => applyEvent(current, 'OFFICIAL_SUCCESS', { officialReceiptVerified: true }), /官方成功回执/);
+  for (const change of [{ candidateId: SHA_C }, { submitIntentSha256: SHA_C },
+    { observedAt: '2000-01-01T00:00:00.000Z' }, { sourceHost: 'other.example.test' },
+    { kind: 'unverified' }, { evidenceSha256: '' }]) {
+    assert.throws(() => applyEvent(current, 'OFFICIAL_SUCCESS', { receipt: { ...officialReceipt(current), ...change } }), /官方成功回执/);
+  }
+  current = applyEvent(current, 'OFFICIAL_SUCCESS', { receipt: { ...officialReceipt(current), ignored: 'unneeded payload' } });
 
   assert.equal(current.state, 'submitted-verified');
+  assert.equal(Object.hasOwn(current.officialReceipt, 'ignored'), false);
   assert.throws(() => applyEvent(current, 'SUBMIT_INTENT', {}), /终态/);
 });
 

@@ -13,6 +13,7 @@
     "role": { "type": "string", "minLength": 1 },
     "location": { "type": ["string", "null"] },
     "employerJobId": { "type": ["string", "null"] },
+    "employerKey": { "type": ["string", "null"], "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$" },
     "officialUrl": { "type": "string", "pattern": "^https://" },
     "mode": { "enum": ["semi-auto", "full-auto"] },
     "state": { "type": "string", "minLength": 1 },
@@ -25,6 +26,7 @@
     "preflight": { "type": ["object", "null"] },
     "artifactLock": { "type": ["object", "null"] },
     "resumeOptimization": { "type": ["object", "null"] },
+    "officialReceipt": { "$ref": "submit-receipt.schema.json" },
     "terminal": { "type": "boolean" },
     "events": { "type": "array" }
   },

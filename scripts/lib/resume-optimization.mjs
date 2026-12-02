@@ -36,6 +36,12 @@ function normalized(value) {
   return value.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
 }
 
+function numberClaims(value) {
+  // Keep the full numeric token, including signs, ranges, dates and known units.
+  const pattern = /[+-]?\d+(?:[.,:/-]\d+)*(?:\s*(?:%|‰|°[cf]|(?:milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|years?|percent|ms|kb|mb|gb|tb|kg|km|cm|mm|hz|khz|mhz|ghz|kwh|kw|fps|[kmb])\b))?/giu;
+  return [...normalized(value).matchAll(pattern)].map(([claim]) => claim.replace(/\s+/g, ''));
+}
+
 export function containsKeyword(content, keyword) {
   const escaped = normalized(keyword).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(?<![\\p{L}\\p{N}_+#])${escaped}(?![\\p{L}\\p{N}_+#])`, 'u').test(normalized(content));
@@ -143,10 +149,21 @@ export function startResumeOptimization({ application, baselineText, jdText, bas
       requireValue(fact.approvedWording.includes(after) || fact.excerpt.includes(after), 'after 必须来自已核验或用户批准的原文措辞');
       requireValue(containsKeyword(after, item.keyword), 'after 未包含目标 keyword');
       if (item.action === 'append-bullet') requireValue(/^[-*] /.test(after), 'append-bullet 必须是普通 bullet');
-      const beforeNumbers = item.before.match(/\d+(?:[.,]\d+)?%?/g) || [];
-      const afterNumbers = after.match(/\d+(?:[.,]\d+)?%?/g) || [];
-      if (item.action === 'replace-text') requireValue(beforeNumbers.every((value) => afterNumbers.includes(value)), '不能删除原有 dates/metrics');
-      requireValue(afterNumbers.every((value) => beforeNumbers.includes(value) || (item.allowNumericChange === true && fact.excerpt.includes(value))), '新增 metrics 必须有来源与显式批准');
+      const beforeNumbers = numberClaims(item.before);
+      const afterNumbers = numberClaims(after);
+      const remaining = [...afterNumbers];
+      if (item.action === 'replace-text') {
+        for (const claim of beforeNumbers) {
+          const position = remaining.indexOf(claim);
+          requireValue(position >= 0, '不能删除原有 dates/metrics');
+          remaining.splice(position, 1);
+        }
+      }
+      if (remaining.length) {
+        const evidenceNumbers = numberClaims(fact.excerpt);
+        requireValue(item.allowNumericChange === true && remaining.every((claim) => evidenceNumbers.includes(claim)),
+          '新增 metrics 必须有完整数字、单位来源与显式批准');
+      }
     }
     return {
       id: item.id, keyword: item.keyword, classification: item.classification,
@@ -255,6 +272,10 @@ export function optimizeFromScore({ optimization, application, feedback, recheck
   requireValue(feedback.sourceTextVerified === true, '必须核验官方评分版本与当前 editable source 的内容一致');
   requireValue(observedAt >= timestamp(optimization.currentDraftCreatedAt, 'draft.createdAt') && observedAt <= nowMs + 60000
     && nowMs - observedAt <= optimization.policy.maximumFeedbackAgeHours * 3600000, 'feedback 过期、来自旧版本或时间无效');
+  if (canRecheck) {
+    requireValue(optimization.observations.every((item) => observedAt > timestamp(item.observedAt, 'previous feedback.observedAt')),
+      'recheck 必须晚于已记录的所有 score observations');
+  }
   requireValue(typeof feedback.score === 'number' && Number.isFinite(feedback.score) && feedback.score >= 0 && feedback.score <= 100, 'score 必须为 0-100');
   requireValue(Array.isArray(feedback.missingKeywords) && feedback.missingKeywords.every((item) => typeof item === 'string'
     && item.trim() && item.length <= 100 && !/[\r\n<>\[\]`]/.test(item)), 'missingKeywords 必须是单行、无 markup 的短词组 array');

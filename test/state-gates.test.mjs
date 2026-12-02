@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  buildResumeReviewManifest,
   buildSubmitReviewManifest,
   createApplication,
   sha256,
@@ -14,7 +15,8 @@ import {
   SHA_D,
   advanceSemiAutoToSubmitReview,
   advanceToResumeReview,
-  applyEvent
+  applyEvent,
+  confirmReview
 } from './helpers.mjs';
 
 function newSemiAuto() {
@@ -36,44 +38,39 @@ function newSemiAuto() {
 
 test('Gate 1 accepts the exact candidate and resume hash', () => {
   const review = advanceToResumeReview(newSemiAuto());
+  const manifest = buildResumeReviewManifest(review);
   const approved = applyEvent(review, 'RESUME_APPROVED', {
-    candidateId: review.candidateId,
-    resumeVersionSha: review.resumeVersionSha
+    manifest, confirmation: confirmReview(manifest)
   }, { actor: 'user' });
 
   assert.equal(approved.state, 'account-registration-required');
   assert.equal(approved.gate1.approvedResumeSha, SHA_A);
   assert.equal(approved.gate1.actor, 'user');
+  assert.equal(approved.gate1.confirmation.reviewSha256, manifest.reviewSha256);
 });
 
 test('Gate 1 rejects resume hash drift', () => {
   const review = advanceToResumeReview(newSemiAuto());
+  const manifest = { ...buildResumeReviewManifest(review), resumeVersionSha: SHA_C };
   assert.throws(
-    () => applyEvent(review, 'RESUME_APPROVED', {
-      candidateId: review.candidateId,
-      resumeVersionSha: SHA_C
-    }, { actor: 'user' }),
+    () => applyEvent(review, 'RESUME_APPROVED', { manifest, confirmation: confirmReview(manifest) }, { actor: 'user' }),
     /resumeVersionSha.*漂移/
   );
 });
 
 test('Gate 1 rejects candidate drift instead of approving a hash out of context', () => {
   const review = advanceToResumeReview(newSemiAuto());
+  const manifest = { ...buildResumeReviewManifest(review), candidateId: SHA_C };
   assert.throws(
-    () => applyEvent(review, 'RESUME_APPROVED', {
-      candidateId: SHA_C,
-      resumeVersionSha: review.resumeVersionSha
-    }, { actor: 'user' }),
-    /candidateId.*不匹配/
+    () => applyEvent(review, 'RESUME_APPROVED', { manifest, confirmation: confirmReview(manifest) }, { actor: 'user' }),
+    /candidate.*漂移/
   );
 });
 
 test('semi-auto account transition requires direct user confirmation', () => {
   let current = advanceToResumeReview(newSemiAuto());
-  current = applyEvent(current, 'RESUME_APPROVED', {
-    candidateId: current.candidateId,
-    resumeVersionSha: current.resumeVersionSha
-  }, { actor: 'user' });
+  const manifest = buildResumeReviewManifest(current);
+  current = applyEvent(current, 'RESUME_APPROVED', { manifest, confirmation: confirmReview(manifest) }, { actor: 'user' });
 
   assert.throws(() => applyEvent(current, 'ACCOUNT_READY'), /用户确认账号/);
 });
@@ -84,7 +81,7 @@ test('Gate 2 exact manifest advances once when every binding is unchanged', () =
     finalButtonLabel: 'Submit application',
     expiresInMinutes: 10
   });
-  const approved = applyEvent(review, 'SUBMIT_APPROVED', { manifest }, { actor: 'user' });
+  const approved = applyEvent(review, 'SUBMIT_APPROVED', { manifest, confirmation: confirmReview(manifest) }, { actor: 'user' });
 
   assert.equal(approved.state, 'submit-authorized');
   assert.equal(approved.gate2.candidateId, review.candidateId);
@@ -111,7 +108,7 @@ test('Gate 2 rejects candidate, resume, form, state-version, and expiry drift', 
   for (const [name, manifest, expected] of cases) {
     await t.test(name, () => {
       assert.throws(
-        () => applyEvent(review, 'SUBMIT_APPROVED', { manifest }, { actor: 'user' }),
+        () => applyEvent(review, 'SUBMIT_APPROVED', { manifest, confirmation: confirmReview(manifest) }, { actor: 'user' }),
         expected
       );
     });
@@ -126,9 +123,32 @@ test('Gate 2 rejects official URL hash drift', () => {
   };
 
   assert.throws(
-    () => applyEvent(review, 'SUBMIT_APPROVED', { manifest }, { actor: 'user' }),
+    () => applyEvent(review, 'SUBMIT_APPROVED', { manifest, confirmation: confirmReview(manifest) }, { actor: 'user' }),
     /officialUrlHash.*不匹配/
   );
+});
+
+test('neither gate accepts a user actor without independent current confirmation', () => {
+  const resume = advanceToResumeReview(newSemiAuto());
+  const resumeManifest = buildResumeReviewManifest(resume);
+  assert.throws(() => applyEvent(resume, 'RESUME_APPROVED', { manifest: resumeManifest }, { actor: 'user' }), /独立用户确认/);
+  const submit = advanceSemiAutoToSubmitReview(newSemiAuto());
+  const manifest = buildSubmitReviewManifest(submit);
+  assert.throws(() => applyEvent(submit, 'SUBMIT_APPROVED', { manifest,
+    confirmation: confirmReview(resumeManifest) }, { actor: 'user' }), /独立用户确认/);
+  assert.throws(() => applyEvent(submit, 'SUBMIT_APPROVED', { manifest: { ...manifest, finalButtonLabel: 'Other button' },
+    confirmation: confirmReview(manifest) }, { actor: 'user' }), /独立用户确认/);
+  assert.throws(() => applyEvent(submit, 'SUBMIT_APPROVED', { manifest, confirmation: confirmReview(manifest) }), /独立用户确认/);
+});
+
+test('reopening a legacy review clears stale form bindings and asks for fresh Gate 1', () => {
+  const submit = advanceSemiAutoToSubmitReview(newSemiAuto());
+  delete submit.gate1.confirmation;
+  const reopened = applyEvent(submit, 'REOPEN_REVIEW');
+  assert.equal(reopened.state, 'resume-review-required');
+  for (const field of ['gate1', 'gate2', 'formSnapshotSha', 'artifactLock', 'answerSnapshotSha']) assert.equal(reopened[field], null);
+  assert.equal(reopened.submitAttemptCount, 0);
+  assert.equal(reopened.resumeVersionSha, submit.resumeVersionSha);
 });
 
 test('CAS rejects an event created from a stale state version', () => {

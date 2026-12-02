@@ -158,12 +158,32 @@ export function createCandidateIdV2({ officialUrl, employerJobId = null }) {
   return sha256(`candidate-identity-v2|${authority}`);
 }
 
+function normalizeEmployerKey(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(value.trim())) {
+    throw new Error('employerKey 必须是官方雇主标识，使用 1-128 个字母、数字、点、下划线或连字符');
+  }
+  return value.trim().toLowerCase();
+}
+
+function scopedRequisitionKey(host, employerKey, requisitionId) {
+  return employerKey && requisitionId ? hashCanonical(['official-requisition-v3', host, employerKey, requisitionId]) : null;
+}
+
+export function createCandidateIdV3({ officialUrl, employerJobId = null, employerKey = null }) {
+  const url = normalizeOfficialUrl(officialUrl);
+  const scoped = scopedRequisitionKey(new URL(url).hostname, normalizeEmployerKey(employerKey), normalizeRequisitionId(employerJobId));
+  return hashCanonical(['candidate-identity-v3', scoped ?? sha256(`official-url|${url}`)]);
+}
+
 export function createCandidateIdentity({
   company,
   role,
   location = null,
   officialUrl,
   employerJobId = null,
+  employerKey = null,
+  identityVersion = 3,
   companyAliases = [],
   roleAliases = [],
   locationAliases = []
@@ -171,13 +191,19 @@ export function createCandidateIdentity({
   const normalizedUrl = normalizeOfficialUrl(officialUrl);
   const host = new URL(normalizedUrl).hostname;
   const normalizedRequisitionId = normalizeRequisitionId(employerJobId);
+  if (![2, 3].includes(identityVersion) || (identityVersion === 2 && employerKey !== null)) {
+    throw new Error('candidate identity version 与 employerKey 不兼容');
+  }
+  const scopedEmployer = normalizeEmployerKey(employerKey);
   const labels = {
     company: buildLabel(company, companyAliases, { field: 'company' }),
     role: buildLabel(role, roleAliases, { field: 'role' }),
     location: buildLabel(location, locationAliases, { field: 'location', required: false })
   };
-  const officialRequisition = normalizedRequisitionId
-    ? sha256(`official-requisition|${host}|${normalizedRequisitionId}`)
+  const officialRequisition = normalizedRequisitionId && (identityVersion === 2 || scopedEmployer)
+    ? identityVersion === 2
+      ? sha256(`official-requisition|${host}|${normalizedRequisitionId}`)
+      : scopedRequisitionKey(host, scopedEmployer, normalizedRequisitionId)
     : null;
   const officialUrlKey = sha256(`official-url|${normalizedUrl}`);
   const context = hashCanonical({
@@ -185,17 +211,20 @@ export function createCandidateIdentity({
     role: labels.role.normalizedAliases,
     location: labels.location.normalizedAliases
   });
-  const canonicalId = createCandidateIdV2({ officialUrl: normalizedUrl, employerJobId });
+  const canonicalId = identityVersion === 2
+    ? createCandidateIdV2({ officialUrl: normalizedUrl, employerJobId })
+    : hashCanonical(['candidate-identity-v3', officialRequisition ?? officialUrlKey]);
 
   return {
-    schemaVersion: 2,
-    identityVersion: 2,
+    schemaVersion: identityVersion,
+    identityVersion,
     candidateId: canonicalId,
     official: {
       host,
       normalizedUrl,
       requisitionId: normalizeDisplayValue(employerJobId, 'employerJobId', false),
-      normalizedRequisitionId
+      normalizedRequisitionId,
+      ...(identityVersion === 3 ? { employerKey: scopedEmployer } : {})
     },
     labels,
     matchKeys: {
@@ -208,25 +237,28 @@ export function createCandidateIdentity({
 
 export function candidateIdentityFromRecord(record) {
   if (record?.candidateIdentity) return assertCandidateIdentity(record.candidateIdentity, record);
-  if (record?.schemaVersion >= 2) throw new Error('candidate identity v2 缺失');
+  if (record?.schemaVersion >= 2) throw new Error('candidate identity 缺失');
   const identity = createCandidateIdentity({
     company: record.company,
     role: record.role,
     location: record.location || null,
     officialUrl: record.officialUrl,
-    employerJobId: record.employerJobId || null
+    employerJobId: record.employerJobId || null,
+    identityVersion: 2
   });
   return identity;
 }
 
 export function assertCandidateIdentity(identity, record = null) {
-  if (identity?.identityVersion !== 2) throw new Error('candidate identity 必须是 v2');
+  if (![2, 3].includes(identity?.identityVersion)) throw new Error('candidate identity 必须是 v2 或 v3');
   const expected = createCandidateIdentity({
+    identityVersion: identity.identityVersion,
     company: record ? record.company : identity.labels?.company?.canonical,
     role: record ? record.role : identity.labels?.role?.canonical,
     location: record ? record.location : identity.labels?.location?.canonical,
     officialUrl: record ? record.officialUrl : identity.official?.normalizedUrl,
     employerJobId: record && Object.hasOwn(record, 'employerJobId') ? record.employerJobId : identity.official?.requisitionId,
+    employerKey: record ? record.employerKey ?? null : identity.official?.employerKey ?? null,
     companyAliases: identity.labels?.company?.aliases || [],
     roleAliases: identity.labels?.role?.aliases || [],
     locationAliases: identity.labels?.location?.aliases || []
@@ -285,6 +317,7 @@ export function runTerminalFirstPreflight({
 
   const findings = [];
   const strongApplicationIds = new Set();
+  const knownApplicationIds = new Set();
   const applications = Array.isArray(applicationIndex) ? applicationIndex : applicationIndex?.applications || [];
   const currentApplicationId = currentApplication?.applicationId || null;
 
@@ -298,6 +331,7 @@ export function runTerminalFirstPreflight({
   }
 
   for (const item of applications) {
+    if (item.applicationId) knownApplicationIds.add(item.applicationId);
     if (item.applicationId === currentApplicationId) continue;
     let observed;
     try {
@@ -315,10 +349,12 @@ export function runTerminalFirstPreflight({
     }
 
     const exactCandidate = item.candidateId === identity.candidateId || observed.candidateId === identity.candidateId;
-    const requisitionCollision = Boolean(
-      identity.matchKeys.officialRequisition
-      && observed.matchKeys.officialRequisition === identity.matchKeys.officialRequisition
-    );
+    const sameHostRequisition = identity.official.normalizedRequisitionId
+      && identity.official.host === observed.official.host
+      && identity.official.normalizedRequisitionId === observed.official.normalizedRequisitionId;
+    const requisitionCollision = Boolean(sameHostRequisition
+      && (!identity.official.employerKey || !observed.official.employerKey
+        || identity.official.employerKey === observed.official.employerKey));
     const urlCollision = observed.matchKeys.officialUrl === identity.matchKeys.officialUrl;
     const strongCollision = exactCandidate || requisitionCollision || urlCollision;
 
@@ -326,14 +362,14 @@ export function runTerminalFirstPreflight({
       strongApplicationIds.add(item.applicationId);
       if (item.terminal || TERMINAL_STATES.has(item.state) || isNoRepeatEvidence(item)) {
         findings.push(terminalFinding(item, exactCandidate ? 'candidate-id-match' : 'official-source-match'));
-      } else if (exactCandidate) {
+      } else if (exactCandidate || urlCollision || (identity.official.employerKey && observed.official.employerKey)) {
         findings.push({
           code: 'active-candidate-already-exists',
           severity: 'stop-duplicate',
           applicationId: item.applicationId,
           candidateId: item.candidateId,
           state: item.state,
-          evidence: 'candidate-id-match'
+          evidence: exactCandidate ? 'candidate-id-match' : 'official-source-match'
         });
       } else {
         findings.push({
@@ -360,9 +396,22 @@ export function runTerminalFirstPreflight({
     }
   }
 
+  const legacyCandidateId = createCandidateIdV2({
+    officialUrl: identity.official.normalizedUrl, employerJobId: identity.official.requisitionId
+  });
+  const legacyUrlCandidateId = createCandidateIdV2({ officialUrl: identity.official.normalizedUrl });
+  const employerKeySha256 = identity.official.employerKey ? sha256(identity.official.employerKey) : null;
   for (const receipt of receipts) {
+    const unresolvedScope = !knownApplicationIds.has(receipt.applicationId)
+      && identity.official.normalizedRequisitionId && receipt.legacyRequisitionMatchSha256 === legacyCandidateId
+      && (!employerKeySha256 || !receipt.officialEmployerKeySha256 || employerKeySha256 === receipt.officialEmployerKeySha256);
     const relevant = receipt.candidateId === identity.candidateId
-      || strongApplicationIds.has(receipt.applicationId);
+      || strongApplicationIds.has(receipt.applicationId)
+      || receipt.officialUrlMatchSha256 === identity.matchKeys.officialUrl
+      || unresolvedScope
+      || Boolean(identity.matchKeys.officialRequisition && receipt.officialRequisitionMatchSha256 === identity.matchKeys.officialRequisition)
+      || (!knownApplicationIds.has(receipt.applicationId)
+        && [legacyCandidateId, legacyUrlCandidateId].includes(receipt.candidateId));
     if (!relevant) continue;
     if (receipt.eventType === 'SUBMIT_INTENT') {
       findings.push({
@@ -663,6 +712,13 @@ export function assertArtifactProvenanceManifest(manifest, application) {
   if (application.resumeOptimization && manifest.optimizationSessionSha256 !== application.resumeOptimization.sessionSha256) {
     throw new Error('artifact manifest optimization session binding 已漂移');
   }
+  if (manifest.schemaVersion !== 1 || manifest.manifestType !== 'artifact-provenance-lock' || !Array.isArray(manifest.artifacts)
+    || manifest.artifacts.filter((item) => item.kind === 'resume').length !== 1
+    || manifest.artifacts.filter((item) => item.kind === 'form-snapshot').length !== 1
+    || manifest.artifacts.find((item) => item.kind === 'resume').contentSha256 !== manifest.resumeVersionSha256
+    || manifest.artifacts.find((item) => item.kind === 'form-snapshot').contentSha256 !== manifest.formSnapshotSha256) {
+    throw new Error('artifact manifest 缺少有效的简历或表单快照');
+  }
   if (manifest.applicationId !== application.applicationId || manifest.candidateId !== application.candidateId
     || manifest.candidateIdentitySha256 !== hashCanonical(identity)
     || manifest.officialUrlSha256 !== sha256(normalizeOfficialUrl(application.officialUrl))
@@ -674,6 +730,66 @@ export function assertArtifactProvenanceManifest(manifest, application) {
     throw new Error('artifact manifest application binding 已漂移');
   }
   return manifest;
+}
+
+function formFieldKey(field) {
+  return hashCanonical([field.semanticKey, field.promptSha256, field.portalQuestionId ?? null]);
+}
+
+export function assertStructuredFormSnapshot(bytes, application, answerSnapshot, artifacts) {
+  let form;
+  try {
+    form = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch {
+    throw new Error('form-snapshot 必须是 UTF-8 JSON');
+  }
+  if (form?.schemaVersion !== 1 || form.applicationId !== application.applicationId
+    || form.candidateId !== application.candidateId || form.answerSnapshotSha256 !== answerSnapshot.answerSnapshotSha256
+    || !Array.isArray(form.fields) || !Array.isArray(form.attachments)
+    || Object.keys(form).some((key) => !['schemaVersion', 'applicationId', 'candidateId', 'answerSnapshotSha256', 'fields', 'attachments'].includes(key))) {
+    throw new Error('form-snapshot 结构或 candidate/answer snapshot 绑定无效');
+  }
+  const expectedFields = new Map();
+  for (const question of answerSnapshot.questions) {
+    if (question.decision === 'not-applicable') continue;
+    const key = formFieldKey(question);
+    const digest = question.answer?.valueSha256;
+    if (expectedFields.has(key) || !SHA256_PATTERN.test(digest || '')) {
+      throw new Error('answer snapshot 含重复问题或缺少应填答案');
+    }
+    expectedFields.set(key, digest);
+  }
+  for (const field of form.fields) {
+    if (!field || typeof field.semanticKey !== 'string' || typeof field.promptSha256 !== 'string'
+      || !(field.portalQuestionId === undefined || field.portalQuestionId === null || typeof field.portalQuestionId === 'string')
+      || typeof field.valueSha256 !== 'string'
+      || Object.keys(field).some((key) => !['semanticKey', 'promptSha256', 'portalQuestionId', 'valueSha256'].includes(key))) {
+      throw new Error('form-snapshot 字段只允许问题标识和答案 hash');
+    }
+    const key = formFieldKey(field);
+    if (expectedFields.get(key) !== field.valueSha256) throw new Error('form-snapshot 字段重复、未获批准或答案已漂移');
+    expectedFields.delete(key);
+  }
+  if (expectedFields.size) throw new Error('form-snapshot 缺少应填字段');
+
+  const expectedAttachments = new Map();
+  for (const artifact of artifacts.filter((entry) => entry.kind !== 'form-snapshot')) {
+    const key = hashCanonical([artifact.kind, artifact.logicalName]);
+    if (expectedAttachments.has(key)) throw new Error('artifact logicalName 在同一 kind 内重复');
+    expectedAttachments.set(key, artifact.contentSha256);
+  }
+  for (const attachment of form.attachments) {
+    if (!attachment || typeof attachment.kind !== 'string' || typeof attachment.logicalName !== 'string'
+      || typeof attachment.contentSha256 !== 'string'
+      || Object.keys(attachment).some((key) => !['kind', 'logicalName', 'contentSha256'].includes(key))) {
+      throw new Error('form-snapshot 附件只允许 kind、logicalName 与内容 hash');
+    }
+    const key = hashCanonical([attachment.kind, attachment.logicalName]);
+    if (expectedAttachments.get(key) !== attachment.contentSha256) throw new Error('form-snapshot 附件重复、未获批准或已漂移');
+    expectedAttachments.delete(key);
+  }
+  if (expectedAttachments.size) throw new Error('form-snapshot 缺少已锁定附件');
+  return form;
 }
 
 export async function buildArtifactProvenanceManifest({
@@ -691,6 +807,8 @@ export async function buildArtifactProvenanceManifest({
   if (Number.isNaN(created.valueOf())) throw new Error('createdAt 必须是有效时间');
 
   const entries = [];
+  const artifactBytes = [];
+  let formBytes;
   for (const [index, item] of artifacts.entries()) {
     if (!ARTIFACT_KINDS.has(item.kind)) throw new Error(`artifacts[${index}].kind 无效`);
     if (!ARTIFACT_SOURCE_TYPES.has(item.sourceType)) throw new Error(`artifacts[${index}].sourceType 无效`);
@@ -698,7 +816,8 @@ export async function buildArtifactProvenanceManifest({
     if (!item.file) throw new Error(`artifacts[${index}].file 不能为空`);
     const bytes = await readFile(item.file);
     const contentSha256 = sha256Buffer(bytes);
-    if (artifactSink) await artifactSink(contentSha256, bytes);
+    if (artifactSink) artifactBytes.push({ contentSha256, bytes });
+    if (item.kind === 'form-snapshot') formBytes = bytes;
     const sourceArtifactSha256 = item.sourceArtifactSha256
       ? requireSha256(item.sourceArtifactSha256, `artifacts[${index}].sourceArtifactSha256`)
       : null;
@@ -731,6 +850,10 @@ export async function buildArtifactProvenanceManifest({
     throw new Error('resume provenance 必须来自已完成 QA 的 optimized draft');
   }
   if (formSnapshot.source.type !== 'portal-form') throw new Error('form-snapshot sourceType 必须是 portal-form');
+  assertStructuredFormSnapshot(formBytes, application, answerSnapshot, entries);
+  if (artifactSink) {
+    for (const { contentSha256, bytes } of artifactBytes) await artifactSink(contentSha256, bytes);
+  }
 
   entries.sort((left, right) => `${left.kind}|${left.logicalName}`.localeCompare(`${right.kind}|${right.logicalName}`));
   const identity = candidateIdentityFromRecord(application);

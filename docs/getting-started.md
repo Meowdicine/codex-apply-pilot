@@ -4,7 +4,7 @@
 
 ## 1. 环境检查
 
-- Node.js 20 或更高版本。
+- Node.js 22 或更高版本。
 - 能够加载本仓库 skills 的 Codex 环境。
 - 用户自己控制的浏览器 profile；不要使用共享、公司受管或来源不明的登录环境。
 - 操作系统 credential store 可用；密码、OTP、cookie 和 token 不写入项目文件。

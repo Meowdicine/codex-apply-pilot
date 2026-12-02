@@ -15,7 +15,7 @@
 - 半自动模式保留两道候选绑定 Gate：简历审核与最终提交审核。
 - 全自动模式只在半自动经验、简历基准、浏览器测试和有限授权全部通过后开放。
 - 用候选 ID、状态版本、artifact hash 和一次性提交意图避免重复提交。
-- 在任何 tailoring、upload 或 browser action 前运行 terminal-first preflight，并用 identity v2、answer snapshot 与 provenance manifest 阻止候选混用。
+- 在任何 tailoring、upload 或 browser action 前运行 terminal-first preflight。岗位身份按已核验雇主区分，并核对已填答案和附件。
 - 根据用户确认的 Simplify score，自动把有真实 evidence 的缺失 keywords 加入本地候选副本；支持有界迭代、最佳版本保留和 QA/Gate 绑定。
 
 ## 两种模式
@@ -33,7 +33,7 @@
 
 ## 快速开始
 
-要求：Node.js 20+、Git，以及能够使用 Codex skills 的 Codex 环境。
+需要 Node.js 22 或更高版本、Git，以及能够使用 Codex skills 的 Codex 环境。CI 在 Windows 和 Ubuntu 上分别验证 Node.js 22 与 24。
 
 ```powershell
 git clone https://github.com/Meowdicine/codex-apply-pilot.git

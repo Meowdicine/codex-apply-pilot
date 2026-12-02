@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { structuredForm } from './helpers.mjs';
 import * as readiness from '../scripts/lib/readiness.mjs';
 import { flattenQuestions, loadQuestionnaire, missingRequiredAnswers, parseAnswer, upsertAnswer } from '../scripts/lib/questionnaire.mjs';
 import { createApplication } from '../scripts/lib/state.mjs';
@@ -256,11 +257,8 @@ test('full-auto CLI locks actual bytes, rechecks final consent and consumes one 
     return result;
   }
   const resumeBytes = Buffer.from('Synthetic full-auto candidate resume');
-  const formBytes = Buffer.from('{"demo":true}');
   const resumeSha = sha256Buffer(resumeBytes);
-  const formSha = sha256Buffer(formBytes);
   await writeFile(path.join(directory, 'resume.pdf'), resumeBytes);
-  await writeFile(path.join(directory, 'form.json'), formBytes);
   await advance('SOURCE_VERIFIED', { officialUrl: 'https://jobs.example.test/demo/review' });
   await advance('ELIGIBILITY_PASSED', { verified: true });
   await advance('RESUME_STARTED');
@@ -273,6 +271,9 @@ test('full-auto CLI locks actual bytes, rechecks final consent and consumes one 
   const snapshot = await invoke(directory, 'snapshot-answers', '--application', id, '--questions-file', questionsFile);
   assert.equal(snapshot.ok, true, snapshot.stderr);
   version = snapshot.value.stateVersion;
+  const formBytes = Buffer.from(JSON.stringify(structuredForm(await readJson(snapshot.value.snapshotPath), resumeSha)));
+  const formSha = sha256Buffer(formBytes);
+  await writeFile(path.join(directory, 'form.json'), formBytes);
   const artifactsFile = path.join(directory, 'artifacts.json');
   await writeJsonAtomic(artifactsFile, { artifacts: [
     { kind: 'resume', logicalName: 'resume.pdf', file: './resume.pdf', sourceType: 'candidate-generated', sourceArtifactSha256: 'a'.repeat(64) },

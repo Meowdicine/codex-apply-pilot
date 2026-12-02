@@ -19,7 +19,7 @@ Plan 绑定 candidate ID、official URL hash、JD hash 与 baseline ID。每条 
 
 `autoAppendSkills` 可自动从 evidence 中选择缺失 technical keywords，无需逐词手写 edit。前提是源 evidence 已明确允许 `canListAsSkill=true`、`keywordCategory=technical`，关键词在原文和当前 JD 中都确实存在。系统仅修改用户指定的现有 Skills 行；不会创建通用默认技能表。
 
-更复杂的 bullet、headline 或 experience 改写使用 `edits` 中批准的 exact before/after anchor。支持 `append-skill`、`replace-text` 与 `append-bullet`。Anchor 必须是唯一的完整行或段落，并位于指定 section；数字和日期默认保留，新增数字还需 source evidence 和显式批准。其他内容、reference 和 Profile 不会被重写。
+更复杂的 bullet、headline 或 experience 改写使用 `edits` 中批准的 exact before/after anchor。支持 `append-skill`、`replace-text` 与 `append-bullet`。Anchor 必须是唯一的完整行或段落，并位于指定 section。替换文本须保留原有数字和日期。新增数字还需显式批准，并在 evidence excerpt 中匹配完整数字以及百分号、日期分隔符或已识别的单位。
 
 ## CLI 流程
 
@@ -48,7 +48,7 @@ Keyword Match 与更广泛的 Resume Score 不能混用。`targetScore` 和 `min
 
 反馈过期、candidate/JD/版本漂移、尚未保存/重新计算、来源 hash 不匹配、未核验事实或 terminal/no-repeat 证据都会阻止继续。重复反馈不会再次改写；重新 start 也不能清空既有预算和历史。
 
-已停止且达到 minimum 的推荐版本，可以用 `resume-optimize-step --recheck` 导入该版本的新 score/export。它只刷新分数与导出文件，不新增 edits、不重置轮数，也不沿用过期的高分；适用于 QA 前重新确认反馈，或对回退后的最佳版本重新导出。Evidence 过期仍需先处理事实核验。
+已停止且达到 minimum 的推荐版本，可以用 `resume-optimize-step --recheck` 导入该版本的新 score/export。复评时间必须晚于已记录的每次评分。复评刷新评分与导出文件，并保留编辑历史和轮数。Evidence 过期时，先重新核验事实。
 
 优化结束后仍须内容与 artifact QA。`RESUME_READY` 必须携带 `optimizationSessionSha256`、`optimizedDraftSha256`、`qaPassed=true`，且 `resumeVersionSha` 必须等于最佳已评分 export 的真实 hash。Gate 1 随后审核该文件。Artifact provenance manifest 的 resume parent hash 必须指向该 optimized draft，最终 Gate 2 继续绑定整个 manifest。
 

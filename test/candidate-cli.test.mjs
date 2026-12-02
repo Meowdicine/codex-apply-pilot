@@ -9,6 +9,7 @@ import test from 'node:test';
 
 import { sha256Buffer } from '../scripts/lib/candidate-integrity.mjs';
 import { contentAddressedJsonPath, readJson, statePaths, withStateLock } from '../scripts/lib/storage.mjs';
+import { approveViaCli, structuredForm } from './helpers.mjs';
 
 const execute = promisify(execFile);
 const cli = fileURLToPath(new URL('../scripts/apply-pilot.mjs', import.meta.url));
@@ -68,16 +69,19 @@ test('CLI locks real artifacts, rejects tampering, and preserves no-repeat after
     return result.value;
   }
   const resumeBytes = Buffer.from('Synthetic approved candidate resume');
-  const formBytes = Buffer.from('{"example":true}');
   const resumeSha = sha256Buffer(resumeBytes);
-  const formSha = sha256Buffer(formBytes);
   await writeFile(path.join(directory, 'resume.pdf'), resumeBytes);
-  await writeFile(path.join(directory, 'form.json'), formBytes);
   await event('SOURCE_VERIFIED', { officialUrl: 'https://jobs.example.test/demo/REQ-001' });
   await event('ELIGIBILITY_PASSED', { verified: true });
   await event('RESUME_STARTED');
   await event('RESUME_READY', { resumeVersionSha: resumeSha });
-  await event('RESUME_APPROVED', { candidateId: created.value.candidateId, resumeVersionSha: resumeSha });
+  const injected = await invoke(directory, 'event', '--application', applicationId, '--type', 'RESUME_APPROVED',
+    '--expected-version', String(version), '--actor', 'user');
+  assert.equal(injected.ok, false);
+  assert.match(injected.stderr, /独立用户确认/);
+  const approvedResume = await approveViaCli(invoke, directory, applicationId, 'resume');
+  assert.equal(approvedResume.ok, true, approvedResume.stderr);
+  version = approvedResume.value.stateVersion;
   await event('ACCOUNT_READY', { userConfirmed: true });
 
   const rawLock = await invoke(directory, 'event', '--application', applicationId,
@@ -95,6 +99,10 @@ test('CLI locks real artifacts, rejects tampering, and preserves no-repeat after
     '--questions-file', questionsFile);
   assert.equal(snapshot.ok, true, snapshot.stderr);
   version = snapshot.value.stateVersion;
+  const form = structuredForm(await readJson(snapshot.value.snapshotPath), resumeSha);
+  const formBytes = Buffer.from(JSON.stringify(form));
+  const formSha = sha256Buffer(formBytes);
+  await writeFile(path.join(directory, 'form.json'), JSON.stringify({ ...form, fields: [] }));
 
   const artifactsFile = path.join(directory, 'artifacts.json');
   await writeFile(artifactsFile, JSON.stringify({ artifacts: [
@@ -102,16 +110,20 @@ test('CLI locks real artifacts, rejects tampering, and preserves no-repeat after
       sourceId: 'demo-baseline', sourceArtifactSha256: 'a'.repeat(64) },
     { kind: 'form-snapshot', logicalName: 'form.json', file: './form.json', sourceType: 'portal-form' }
   ] }));
-  const lock = await invoke(directory, 'lock-artifacts', '--application', applicationId,
-    '--artifacts-file', artifactsFile);
+  const lockArgs = ['lock-artifacts', '--application', applicationId, '--artifacts-file', artifactsFile];
+  const missingField = await invoke(directory, ...lockArgs);
+  assert.equal(missingField.ok, false);
+  assert.match(missingField.stderr, /缺少应填字段/);
+  await writeFile(path.join(directory, 'form.json'), formBytes);
+  const lock = await invoke(directory, ...lockArgs);
   assert.equal(lock.ok, true, lock.stderr);
   version = lock.value.stateVersion;
   await writeFile(path.join(directory, 'resume.pdf'), 'Changed original after lock');
   assert.deepEqual(await readFile(path.join(directory, 'artifacts', resumeSha)), resumeBytes);
   await event('FORM_STAGED', { formSnapshotSha: formSha });
-  const manifest = await invoke(directory, 'manifest', '--application', applicationId);
-  assert.equal(manifest.ok, true, manifest.stderr);
-  await event('SUBMIT_APPROVED', { manifest: manifest.value });
+  const approvedSubmit = await approveViaCli(invoke, directory, applicationId, 'submit');
+  assert.equal(approvedSubmit.ok, true, approvedSubmit.stderr);
+  version = approvedSubmit.value.stateVersion;
 
   const paths = statePaths(directory);
   const snapshotPath = contentAddressedJsonPath(paths.answerSnapshotsDir, applicationId,
@@ -138,4 +150,16 @@ test('CLI locks real artifacts, rejects tampering, and preserves no-repeat after
   const repeat = await invoke(directory, ...newCandidate);
   assert.equal(repeat.ok, false);
   assert.match(repeat.stderr, /stop-no-repeat/);
+  const receiptBinding = await invoke(directory, 'submit-receipt-binding', '--application', applicationId);
+  assert.equal(receiptBinding.ok, true, receiptBinding.stderr);
+  const receiptPath = path.join(directory, 'official-receipt.json');
+  await writeFile(receiptPath, JSON.stringify({ ...receiptBinding.value, kind: 'portal-confirmation',
+    sourceHost: 'jobs.example.test', verifiedBy: 'user', observedAt: new Date().toISOString(),
+    evidenceSha256: 'a'.repeat(64) }));
+  const recorded = await invoke(directory, 'record-submit-receipt', '--application', applicationId,
+    '--expected-version', String(version), '--receipt-file', receiptPath);
+  assert.equal(recorded.ok, true, recorded.stderr);
+  assert.equal(recorded.value.state, 'submitted-verified');
+  assert.match(recorded.value.officialReceiptSha256, /^[a-f0-9]{64}$/);
+  assert.match((await invoke(directory, ...newCandidate)).stderr, /stop-no-repeat/);
 });

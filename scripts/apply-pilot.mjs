@@ -20,10 +20,12 @@ import {
   withStateLock
 } from './lib/storage.mjs';
 import {
+  buildResumeReviewManifest,
   buildSubmitReviewManifest,
   createApplication,
   transition
 } from './lib/state.mjs';
+import { submissionReceiptBinding } from './lib/review-evidence.mjs';
 import {
   flattenQuestions,
   loadQuestionnaire,
@@ -37,6 +39,7 @@ import {
   applyCollisionReview,
   assertArtifactProvenanceManifest,
   assertCandidateAnswerSnapshot,
+  assertStructuredFormSnapshot,
   buildArtifactProvenanceManifest,
   buildCandidateAnswerSnapshot,
   candidateIdentityFromRecord,
@@ -152,6 +155,7 @@ function identityFromOptions(options) {
     location: options.location ? String(options.location) : null,
     officialUrl: requireOption(options, 'official-url'),
     employerJobId: options['job-id'] ? String(options['job-id']) : null,
+    employerKey: options['employer-key'] === undefined ? null : requireOption(options, 'employer-key'),
     companyAliases: parseCsvOption(options['company-aliases']),
     roleAliases: parseCsvOption(options['role-aliases']),
     locationAliases: parseCsvOption(options['location-aliases'])
@@ -223,6 +227,7 @@ async function validateLockedArtifacts(paths, application) {
     if (sha256Buffer(bytes) !== artifact.contentSha256 || bytes.byteLength !== artifact.byteLength) {
       throw new Error('artifact frozen bytes 已漂移');
     }
+    if (artifact.kind === 'form-snapshot') assertStructuredFormSnapshot(bytes, application, snapshot, manifest.artifacts);
   }
 }
 
@@ -240,9 +245,9 @@ function helpText() {
   apply-pilot mode --set semi-auto|full-auto
   apply-pilot preflight --application APPLICATION_ID [--collision-review-file PATH] [--json]
   apply-pilot preflight --company NAME --role ROLE --official-url HTTPS_URL
-      [--job-id ID] [--location LOCATION] [--company-aliases CSV] [--role-aliases CSV]
+      [--job-id ID] [--employer-key OFFICIAL_EMPLOYER_KEY] [--location LOCATION] [--company-aliases CSV] [--role-aliases CSV]
   apply-pilot new-application --company NAME --role ROLE --official-url HTTPS_URL
-      [--job-id ID] [--location LOCATION] [--portal-family NAME] [--mode semi-auto|full-auto]
+      [--job-id ID] [--employer-key OFFICIAL_EMPLOYER_KEY] [--location LOCATION] [--portal-family NAME] [--mode semi-auto|full-auto]
       [--company-aliases CSV] [--role-aliases CSV] [--location-aliases CSV]
       [--collision-review-file PATH]
   apply-pilot snapshot-answers --application APPLICATION_ID --questions-file PATH
@@ -253,7 +258,11 @@ function helpText() {
   apply-pilot resume-optimize-status --application APPLICATION_ID
   apply-pilot event --application APPLICATION_ID --type EVENT_TYPE
       --expected-version N [--payload-json JSON|--payload-file PATH] [--idempotency-key KEY]
-  apply-pilot manifest --application APPLICATION_ID [--button-label LABEL] [--expires-minutes N]
+  apply-pilot manifest --application APPLICATION_ID [--gate resume|submit] [--button-label LABEL] [--expires-minutes N]
+  apply-pilot approve --application APPLICATION_ID --manifest-file PATH --confirmation-file PATH
+  apply-pilot submit-receipt-binding --application APPLICATION_ID
+  apply-pilot record-submit-receipt --application APPLICATION_ID --expected-version N --receipt-file PATH
+  apply-pilot reopen-review --application APPLICATION_ID --expected-version N
   apply-pilot doctor [--json]
 
 默认状态目录：当前目录的 .apply-pilot（已被 .gitignore 忽略）。`;
@@ -376,6 +385,7 @@ async function commandNewApplication(stateDir, options) {
     location: options.location ? String(options.location) : null,
     officialUrl: requireOption(options, 'official-url'),
     employerJobId: options['job-id'] ? String(options['job-id']) : null,
+    employerKey: identity.official.employerKey,
     portalFamily: options['portal-family'] ? String(options['portal-family']) : 'unknown',
     mode,
     candidateIdentity: identity,
@@ -514,15 +524,16 @@ async function commandEvent(stateDir, options) {
   if (['ANSWER_SNAPSHOT_LOCKED', 'ARTIFACT_PROVENANCE_LOCKED'].includes(eventType)) {
     throw new Error('请使用 snapshot-answers 或 lock-artifacts 创建并核验实际内容，禁止手工注入 lock event');
   }
+  if (['RESUME_APPROVED', 'SUBMIT_APPROVED'].includes(eventType)) throw new Error('审批必须使用 approve 并提供独立用户确认文件');
+  if (['OFFICIAL_SUCCESS', 'OFFICIAL_SUCCESS_RECONCILE'].includes(eventType)) throw new Error('成功回执必须使用 record-submit-receipt');
+  if (eventType === 'REOPEN_REVIEW') throw new Error('请使用 reopen-review');
   const preflightEvents = new Set([
     'SOURCE_VERIFIED',
     'ELIGIBILITY_PASSED',
     'RESUME_STARTED',
     'RESUME_READY',
-    'RESUME_APPROVED',
     'ACCOUNT_READY',
     'FORM_STAGED',
-    'SUBMIT_APPROVED',
     'SUBMIT_INTENT'
   ]);
   if (preflightEvents.has(eventType)) {
@@ -533,7 +544,8 @@ async function commandEvent(stateDir, options) {
     payload = { ...payload, preflightReportSha256: preflight.preflightReportSha256 };
     if (current.mode === 'full-auto') payload.fullAutoReadinessPassed = true;
   }
-  if (current.schemaVersion >= 2 && ['FORM_STAGED', 'SUBMIT_APPROVED', 'SUBMIT_INTENT'].includes(eventType)) {
+  if (['FORM_STAGED', 'SUBMIT_INTENT'].includes(eventType)) {
+    if (current.schemaVersion < 2) throw new Error('旧 schema 缺少当前表单证据，不能继续提交');
     await validateLockedArtifacts(paths, current);
   }
   if (eventType === 'RESUME_READY') {
@@ -561,12 +573,64 @@ async function commandEvent(stateDir, options) {
 async function commandManifest(stateDir, options) {
   const paths = await ensureInitialized(stateDir);
   const application = await loadApplication(paths, requireOption(options, 'application'));
-  if (application.schemaVersion >= 2) await validateLockedArtifacts(paths, application);
-  const manifest = buildSubmitReviewManifest(application, {
-    finalButtonLabel: options['button-label'] ? String(options['button-label']) : undefined,
-    expiresInMinutes: options['expires-minutes'] ? parseInteger(options['expires-minutes'], 'expires-minutes') : 30
-  });
+  const gate = options.gate === undefined ? 'submit' : requireOption(options, 'gate');
+  if (!['resume', 'submit'].includes(gate)) throw new Error('--gate 必须是 resume 或 submit');
+  if (application.schemaVersion < 2) throw new Error('旧 schema 缺少当前审批证据');
+  const expiresInMinutes = options['expires-minutes'] === undefined ? 30 : parseInteger(requireOption(options, 'expires-minutes'), 'expires-minutes');
+  if (gate === 'submit') await validateLockedArtifacts(paths, application);
+  const manifest = gate === 'resume' ? buildResumeReviewManifest(application, { expiresInMinutes })
+    : buildSubmitReviewManifest(application, {
+      finalButtonLabel: options['button-label'] === undefined ? undefined : requireOption(options, 'button-label'),
+      expiresInMinutes
+    });
   print(manifest, true);
+}
+
+async function commandAdvanceReview(stateDir, options, command) {
+  const paths = await ensureInitialized(stateDir);
+  const application = await loadApplication(paths, requireOption(options, 'application'));
+  if (application.schemaVersion < 2) throw new Error('旧 schema 缺少当前审批证据');
+  const preflight = await evaluatePreflight(paths, candidateIdentityFromRecord(application), application);
+  assertPreflightSafe(preflight);
+  let type = 'REOPEN_REVIEW';
+  let payload = { preflightReportSha256: preflight.preflightReportSha256 };
+  let actor = 'codex';
+  if (command === 'approve') {
+    const [manifest, confirmation] = await Promise.all([
+      readJson(path.resolve(requireOption(options, 'manifest-file'))),
+      readJson(path.resolve(requireOption(options, 'confirmation-file')))
+    ]);
+    if (!['resume', 'submit'].includes(manifest?.gate) || application.mode !== 'semi-auto') {
+      throw new Error('approve 只接受半自动 resume 或 submit 清单');
+    }
+    if (manifest.gate === 'submit') await validateLockedArtifacts(paths, application);
+    type = manifest.gate === 'resume' ? 'RESUME_APPROVED' : 'SUBMIT_APPROVED';
+    payload = { ...payload, manifest, confirmation };
+    actor = 'user';
+  } else if (parseInteger(requireOption(options, 'expected-version'), 'expected-version') !== application.stateVersion) {
+    throw new Error('stale stateVersion');
+  }
+  await persistPreflight(paths, preflight);
+  const result = await transitionAndPersist(paths, application, type, payload, { actor });
+  print({ status: 'transitioned', applicationId: application.applicationId, state: result.application.state,
+    stateVersion: result.application.stateVersion, receipt: result.receipt }, true);
+}
+
+async function commandSubmitReceipt(stateDir, options, command) {
+  const paths = await ensureInitialized(stateDir);
+  const application = await loadApplication(paths, requireOption(options, 'application'));
+  if (command === 'submit-receipt-binding') {
+    print({ schemaVersion: 1, ...submissionReceiptBinding(application), stateVersion: application.stateVersion }, true);
+    return;
+  }
+  if (parseInteger(requireOption(options, 'expected-version'), 'expected-version') !== application.stateVersion) {
+    throw new Error('stale stateVersion');
+  }
+  const receipt = await readJson(path.resolve(requireOption(options, 'receipt-file')));
+  const type = application.state === 'unknown-submit-state-no-repeat' ? 'OFFICIAL_SUCCESS_RECONCILE' : 'OFFICIAL_SUCCESS';
+  const result = await transitionAndPersist(paths, application, type, { receipt }, { actor: 'user' });
+  print({ status: 'transitioned', applicationId: application.applicationId, state: result.application.state,
+    stateVersion: result.application.stateVersion, officialReceiptSha256: result.application.officialReceipt.receiptSha256 }, true);
 }
 
 async function commandDoctor(stateDir, options) {
@@ -655,6 +719,14 @@ async function main() {
       break;
     case 'manifest':
       await commandManifest(stateDir, options);
+      break;
+    case 'approve':
+    case 'reopen-review':
+      await commandAdvanceReview(stateDir, options, command);
+      break;
+    case 'submit-receipt-binding':
+    case 'record-submit-receipt':
+      await commandSubmitReceipt(stateDir, options, command);
       break;
     case 'doctor':
       await commandDoctor(stateDir, options);

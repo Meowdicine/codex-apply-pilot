@@ -232,6 +232,7 @@ export async function saveApplication(paths, application) {
     role: application.role,
     location: application.location || null,
     employerJobId: application.employerJobId || null,
+    employerKey: application.employerKey ?? null,
     officialUrl: application.officialUrl,
     portalFamily: application.portalFamily,
     mode: application.mode,
