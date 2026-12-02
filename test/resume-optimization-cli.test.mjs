@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { approveViaCli, structuredForm } from './helpers.mjs';
 import { createApplication } from '../scripts/lib/state.mjs';
 import { sha256 } from '../scripts/lib/candidate-integrity.mjs';
 import { initializeState, readJson, saveApplication, writeJsonAtomic } from '../scripts/lib/storage.mjs';
@@ -108,9 +109,7 @@ test('CLI optimizes a frozen candidate copy and binds fresh scoring plus QA to G
   const persisted = await readJson(path.join(f.paths.applicationsDir, `${f.application.applicationId}.json`));
   assert.equal(persisted.resumeOptimization.observedScore, 94);
   assert.equal(persisted.resumeOptimization.baselineSha256, sha256(f.baseline));
-  const approved = await run(f.directory, 'event', '--application', f.application.applicationId,
-    '--type', 'RESUME_APPROVED', '--expected-version', String(ready.value.stateVersion),
-    '--payload-json', JSON.stringify({ candidateId: f.application.candidateId, resumeVersionSha: persisted.resumeVersionSha }));
+  const approved = await approveViaCli(run, f.directory, f.application.applicationId, 'resume');
   assert.equal(approved.ok, true, approved.error);
   const account = await run(f.directory, 'event', '--application', f.application.applicationId,
     '--type', 'ACCOUNT_READY', '--expected-version', String(approved.value.stateVersion), '--payload-json', '{"userConfirmed":true}');
@@ -123,7 +122,8 @@ test('CLI optimizes a frozen candidate copy and binds fresh scoring plus QA to G
   const snapshot = await run(f.directory, 'snapshot-answers', '--application', f.application.applicationId,
     '--questions-file', path.join(f.directory, 'questions.json'));
   assert.equal(snapshot.ok, true, snapshot.error);
-  await writeJsonAtomic(path.join(f.directory, 'form.json'), { example: true });
+  await writeJsonAtomic(path.join(f.directory, 'form.json'),
+    structuredForm(await readJson(snapshot.value.snapshotPath), persisted.resumeVersionSha));
   const artifacts = { artifacts: [
     { kind: 'resume', logicalName: 'resume.pdf', file: './scored.pdf', sourceType: 'candidate-generated', sourceArtifactSha256: 'a'.repeat(64) },
     { kind: 'form-snapshot', logicalName: 'form.json', file: './form.json', sourceType: 'portal-form' }

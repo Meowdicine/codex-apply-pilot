@@ -15,6 +15,8 @@
 
 只有对该准确 artifact 的明确批准才能继续。任何编辑、re-export、candidate/source drift 或 state replacement 都会使批准失效。
 
+运行 `manifest --gate resume`，向用户展示绑定信息。用户核对后单独提供含 `reviewSha256` 的确认文件，再通过 `approve` 登记。
+
 ## Gate 2
 
 只从 `submit-review-required` 生成 manifest。绑定：
@@ -30,6 +32,8 @@
 - short `expiresAt`.
 
 批准必须是用户对当前 manifest 的直接决定。“Continue”、Gate-1 批准、旧候选批准或一般许可都不是 Gate-2 authority。
+
+运行 `manifest --gate submit` 生成清单，用户为该清单单独确认。确认文件由用户提供。CLI 操作员不得代写用户确认。
 
 ## 点击前验证
 

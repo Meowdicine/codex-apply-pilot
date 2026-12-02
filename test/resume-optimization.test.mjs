@@ -239,3 +239,30 @@ test('multiple approved Skills edits share a line without losing prior additions
   assert.match(result.currentText, /Tools: Python, CI\/CD, Bash/);
   assert.equal(result.appliedEditIds.length, 2);
 });
+
+test('recheck cannot replace a newer score with an older or equal timestamp', () => {
+  const fixture = optimizationFixture();
+  const start = startResumeOptimization(fixture);
+  const recent = '2026-01-15T12:02:00.000Z';
+  const stopped = optimizeFromScore({ optimization: start, application: fixture.application,
+    feedback: scoreFor(start, 94, [], { observedAt: recent }), now: recent });
+  for (const observedAt of [NOW, recent]) {
+    assert.throws(() => optimizeFromScore({ optimization: stopped, application: fixture.application,
+      feedback: scoreFor(stopped, 80, [], { observedAt }), recheckOnly: true, recommendedText: fixture.baselineText,
+      now: '2026-01-15T12:03:00.000Z' }), /recheck 必须晚于/);
+  }
+});
+
+test('numeric evidence requires the exact metric rather than a substring or a different unit', () => {
+  for (const [sourceClaim, editClaim] of [['50%', '0%'], ['5 seconds', '5 ms'], ['2026-02', '2026']]) {
+    const fixture = optimizationFixture();
+    const excerpt = `- Used CI/CD for ${sourceClaim}.`;
+    const after = `- Used CI/CD for ${editClaim}.`;
+    fixture.evidenceSources.pipeline = excerpt;
+    Object.assign(fixture.plan.evidence[0], { excerpt, sourceSha256: sha256(excerpt), approvedWording: [after] });
+    Object.assign(fixture.plan.edits[0], { after, allowNumericChange: true });
+    assert.throws(() => startResumeOptimization(fixture), /新增 metrics/);
+    fixture.plan.edits[0].after = excerpt;
+    assert.doesNotThrow(() => startResumeOptimization(fixture));
+  }
+});

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Meowdicine/codex-apply-pilot/schemas/submit-receipt.schema.json",
+  "title": "Apply Pilot verified submission receipt",
+  "type": "object",
+  "required": ["schemaVersion", "applicationId", "candidateId", "officialUrlSha256", "submitIntentSha256",
+    "kind", "sourceHost", "verifiedBy", "observedAt", "evidenceSha256"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "applicationId": { "type": "string", "minLength": 8 },
+    "candidateId": { "$ref": "#/$defs/sha256" },
+    "officialUrlSha256": { "$ref": "#/$defs/sha256" },
+    "submitIntentSha256": { "$ref": "#/$defs/sha256" },
+    "kind": { "enum": ["portal-confirmation", "official-email"] },
+    "sourceHost": { "type": "string", "pattern": "^[a-z0-9]+(?:[-.][a-z0-9]+)*\\.[a-z0-9]+$" },
+    "verifiedBy": { "const": "user" },
+    "observedAt": { "type": "string", "format": "date-time" },
+    "evidenceSha256": { "$ref": "#/$defs/sha256" },
+    "receiptSha256": { "$ref": "#/$defs/sha256" },
+    "stateVersion": { "type": "integer", "minimum": 0 }
+  },
+  "$defs": { "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+  "additionalProperties": false
+}

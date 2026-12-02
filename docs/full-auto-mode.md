@@ -54,6 +54,8 @@ resume-preparing
 
 每次转移仍要求当前 `stateVersion`，并绑定 `candidateId`、`resumeVersionSha` 与 `formSnapshotSha`。在最终点击前先持久化一次性 intent；`submitAttemptCount` 最大为 1。
 
+记录 `submitted-verified` 时，全自动和半自动使用同一份[提交回执流程](semi-auto-mode.md#提交回执)。用户核验官方证据后导入与 intent 绑定的回执。
+
 ## 始终不可自动处理
 
 - CAPTCHA、Cloudflare、OTP/非邮箱 2FA。

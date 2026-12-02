@@ -6,15 +6,18 @@ import test from 'node:test';
 
 import {
   applyCollisionReview,
+  assertStructuredFormSnapshot,
   buildArtifactProvenanceManifest,
   buildCandidateAnswerSnapshot,
   createCandidateIdentity,
+  createCandidateIdV2,
   hashCanonical,
   hashDocument,
   runTerminalFirstPreflight,
   sha256Buffer
 } from '../scripts/lib/candidate-integrity.mjs';
 import { createApplication } from '../scripts/lib/state.mjs';
+import { structuredForm } from './helpers.mjs';
 
 const NOW = '2026-01-15T00:00:00.000Z';
 const PREFLIGHT = {
@@ -101,7 +104,7 @@ test('loaded answer snapshots reject tampering and foreign application bindings'
   }), /snapshot.*applicationId/);
 });
 
-test('candidate identity v2 is stable across tracking parameters, aliases, and requisition formatting', () => {
+test('candidate identity is stable across tracking parameters, aliases, and requisition formatting', () => {
   const left = identity();
   const right = identity({
     officialUrl: 'https://JOBS.EXAMPLE.TEST/openings/123/?team=cloud&utm_campaign=x',
@@ -110,10 +113,43 @@ test('candidate identity v2 is stable across tracking parameters, aliases, and r
     roleAliases: []
   });
   assert.equal(left.candidateId, right.candidateId);
-  assert.equal(left.matchKeys.officialRequisition, right.matchKeys.officialRequisition);
+  assert.equal(left.matchKeys.officialRequisition, null);
   assert.equal(left.matchKeys.officialUrl, right.matchKeys.officialUrl);
   assert.ok(left.labels.company.normalizedAliases.includes('example systems inc'));
   assert.equal(left.candidateId, identity({ officialUrl: 'https://jobs.example.test./openings/123?team=cloud' }).candidateId);
+});
+
+test('v3 scopes shared platform requisitions to the verified employer and retains legacy no-repeat', () => {
+  const left = identity({ employerKey: 'Example-A', officialUrl: 'https://jobs.example.test/a/openings/123' });
+  const same = identity({ employerKey: 'example-a', officialUrl: 'https://jobs.example.test/a/jobs/123' });
+  const right = identity({ employerKey: 'example-b', company: 'Example Services',
+    companyAliases: [], officialUrl: 'https://jobs.example.test/b/openings/123' });
+  assert.equal(left.candidateId, same.candidateId);
+  assert.notEqual(left.candidateId, right.candidateId);
+  const prior = createApplication({ company: left.labels.company.canonical, role: left.labels.role.canonical,
+    location: left.labels.location.canonical, officialUrl: left.official.normalizedUrl,
+    employerJobId: left.official.requisitionId, employerKey: left.official.employerKey });
+  Object.assign(prior, { state: 'submitted-verified', terminal: true, submitAttemptCount: 1 });
+  const preflight = (value, applicationIndex = [prior], receipts = []) => runTerminalFirstPreflight({
+    identity: value, applicationIndex, receipts, checkedAt: NOW
+  });
+  assert.equal(preflight(same).decision, 'stop-no-repeat');
+  assert.equal(preflight(right).decision, 'proceed');
+  assert.equal(preflight(identity({ officialUrl: left.official.normalizedUrl })).decision, 'stop-no-repeat');
+  assert.equal(preflight(same, [], [{ candidateId: prior.candidateId, eventType: 'SUBMIT_INTENT' }]).decision, 'stop-no-repeat');
+  const legacy = identity({ identityVersion: 2 });
+  const oldRecord = createApplication({ company: legacy.labels.company.canonical, role: legacy.labels.role.canonical,
+    location: legacy.labels.location.canonical, officialUrl: legacy.official.normalizedUrl,
+    employerJobId: legacy.official.requisitionId, candidateIdentity: legacy });
+  Object.assign(oldRecord, { state: 'submitted-verified', terminal: true, submitAttemptCount: 1 });
+  assert.equal(preflight(same, [oldRecord]).decision, 'stop-no-repeat');
+  const legacyKey = createCandidateIdV2({
+    officialUrl: same.official.normalizedUrl, employerJobId: same.official.requisitionId
+  });
+  const oldReceipt = { candidateId: legacyKey, eventType: 'SUBMIT_INTENT' };
+  assert.equal(preflight(same, [], [oldReceipt]).decision, 'stop-no-repeat');
+  const receipt = { candidateId: left.candidateId, legacyRequisitionMatchSha256: legacyKey, eventType: 'SUBMIT_INTENT' };
+  assert.equal(preflight(identity({ officialUrl: 'https://jobs.example.test/demo/unknown-scope' }), [], [receipt]).decision, 'stop-no-repeat');
 });
 
 test('terminal-first preflight blocks receipt evidence and cannot collision-review it away', () => {
@@ -229,15 +265,17 @@ test('artifact provenance hashes actual files and binds resume, form, answers, a
   const resumePath = path.join(directory, 'resume.pdf');
   const formPath = path.join(directory, 'form.json');
   const resumeBytes = Buffer.from('synthetic resume artifact');
-  const formBytes = Buffer.from('{"synthetic":true}');
-  await Promise.all([
-    writeFile(resumePath, resumeBytes),
-    writeFile(formPath, formBytes)
-  ]);
   const candidate = application();
   candidate.resumeVersionSha = sha256Buffer(resumeBytes);
   const answerSnapshot = candidateSnapshot(candidate);
   candidate.answerSnapshotSha = answerSnapshot.answerSnapshotSha256;
+  const form = structuredForm(answerSnapshot, candidate.resumeVersionSha);
+  form.attachments[0].logicalName = 'candidate-resume.pdf';
+  const formBytes = Buffer.from(JSON.stringify(form));
+  await Promise.all([
+    writeFile(resumePath, resumeBytes),
+    writeFile(formPath, formBytes)
+  ]);
   const manifest = await buildArtifactProvenanceManifest({
     application: candidate,
     answerSnapshot,
@@ -268,6 +306,20 @@ test('artifact provenance hashes actual files and binds resume, form, answers, a
   assert.equal(manifest.answerSnapshotSha256, candidate.answerSnapshotSha);
   assert.equal(manifest.candidateId, candidate.candidateId);
   assert.equal(manifest.artifacts.find((item) => item.kind === 'resume').byteLength, resumeBytes.byteLength);
+  for (const mutate of [
+    (entry) => { entry.fields[0].valueSha256 = 'f'.repeat(64); },
+    (entry) => { entry.fields.push(entry.fields[0]); },
+    (entry) => { entry.fields[0].value = 'unnecessary plaintext'; },
+    (entry) => { entry.fields[0].promptSha256 = 'f'.repeat(64); },
+    (entry) => { entry.attachments = []; },
+    (entry) => { entry.attachments[0].contentSha256 = 'f'.repeat(64); },
+    (entry) => { entry.answerSnapshotSha256 = 'f'.repeat(64); }
+  ]) {
+    const changed = structuredClone(form);
+    mutate(changed);
+    assert.throws(() => assertStructuredFormSnapshot(Buffer.from(JSON.stringify(changed)),
+      candidate, answerSnapshot, manifest.artifacts), /form-snapshot/);
+  }
 });
 
 test('stored answer snapshots reject empty, never-store, and inferred legal answers', () => {

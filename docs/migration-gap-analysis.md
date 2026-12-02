@@ -48,7 +48,7 @@
 | exact-prompt reuse 边界 | 只允许 candidate review 后复用；开放式回答默认 draft-only |
 | 示例一致性 | 移除 null 法律答案并修正 protected automation policy |
 | terminal-first preflight | 创建候选及高风险 event 前扫描 index、terminal receipts、submit intent 与 collision evidence |
-| canonical candidate identity v2 | official requisition/URL 强身份 + company/role/location alias collision review |
+| canonical candidate identity | official requisition/URL 强身份、雇主标识区分与 alias collision review |
 | candidate answer snapshot | 冻结 exact prompt、semantic key、answer source/revision、expiry 与 review decision |
 | artifact provenance lock | 从实际 bytes 绑定 resume、form、可选文档、source baseline、candidate 与 answer snapshot |
 | score-guided keywords 优化 | 用户确认的官方评分 + 已批准 evidence 驱动本地自动补词/改写；有界迭代、最佳版本、source/export hash 与 QA/Gate 绑定 |
@@ -58,7 +58,7 @@
 | 优先级 | 能力 | 为什么不能塞进 questionnaire |
 |---|---|---|
 | P1 | source authority 与 freshness | official posting、mirror、school system、tracker 各自需要 authority、accessedAt、freshness 和 contradiction semantics |
-| P1 | confirmation reconciliation | 页面成功文案、email receipt、ATS confirmation ID 与人工完成需要区分；未知结果不得重试 |
+| 已实现 | confirmation reconciliation | 用户核验官方成功页或官方邮件，导入与 submit intent 绑定的回执。未知结果保持防重状态 |
 | P1 | adapter allowlist contract | 每个 portal family 需要 terms-verified timestamp、允许动作、Hard Stop、失败状态和 synthetic/dry-run evidence |
 | P1 | browser risk controls | tab ownership、single-flight、speed/cooldown、one-code attempt、sandbox smoke test 与 handoff recovery |
 | P2 | lead discovery/scoring separation | search、tailor、portal execution 与 final approval 应是独立 authority，避免一个 worker 扩权 |

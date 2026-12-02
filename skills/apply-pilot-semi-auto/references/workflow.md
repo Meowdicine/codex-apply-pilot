@@ -47,4 +47,4 @@ discovered
 - uncertain account outcome：`ACCOUNT_UNKNOWN`；
 - uncertain post-click outcome：`SUBMIT_UNKNOWN`。
 
-不得重新打开 terminal state。`OFFICIAL_SUCCESS_RECONCILE` 只允许将后来取得的官方回执附到 `unknown-submit-state-no-repeat`；它绝不触发第二次点击。
+用户核验官方证据后，使用 `record-submit-receipt` 登记与 submit intent 绑定的最小回执。后来取得证据时，同一命令可将 `unknown-submit-state-no-repeat` 对账为 `submitted-verified`。提交次数保持不变。

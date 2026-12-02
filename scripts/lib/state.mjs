@@ -1,12 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import {
   createCandidateIdV2,
+  createCandidateIdV3,
   createCandidateIdentity,
   assertCandidateIdentity,
   hashCanonical,
   normalizeOfficialUrl,
   sha256
 } from './candidate-integrity.mjs';
+import { rejectSecretValue } from './questionnaire.mjs';
+import { reviewManifest, validateReviewConfirmation, validateSubmissionReceipt } from './review-evidence.mjs';
 
 export { hashCanonical, normalizeOfficialUrl, sha256 };
 
@@ -23,8 +26,8 @@ export const TERMINAL_STATES = new Set([
 
 const AUTHORIZED_SUBMIT_STATES = new Set(['submit-authorized', 'submit-authorized-by-policy']);
 
-export function createCandidateId({ officialUrl, employerJobId }) {
-  return createCandidateIdV2({ officialUrl, employerJobId });
+export function createCandidateId({ officialUrl, employerJobId, employerKey }) {
+  return createCandidateIdV3({ officialUrl, employerJobId, employerKey });
 }
 
 export function createApplication({
@@ -33,6 +36,7 @@ export function createApplication({
   location = null,
   officialUrl,
   employerJobId = null,
+  employerKey = null,
   portalFamily = 'unknown',
   mode = 'semi-auto',
   companyAliases = [],
@@ -50,12 +54,12 @@ export function createApplication({
     location,
     officialUrl: normalizedUrl,
     employerJobId,
+    employerKey,
     companyAliases,
     roleAliases,
     locationAliases
   });
-  assertCandidateIdentity(identity, { company, role, location, officialUrl: normalizedUrl, employerJobId });
-  if (identity.identityVersion !== 2) throw new Error('新 application 必须使用 candidate identity v2');
+  assertCandidateIdentity(identity, { company, role, location, officialUrl: normalizedUrl, employerJobId, employerKey });
   if (identity.official.normalizedUrl !== normalizedUrl) throw new Error('candidate identity officialUrl 已漂移');
   if (preflight && (!preflight.safeToProceed || !/^[a-f0-9]{64}$/i.test(preflight.reportSha256 || ''))) {
     throw new Error('application preflight 必须 safeToProceed 并绑定 report SHA-256');
@@ -71,6 +75,7 @@ export function createApplication({
     role: role.trim(),
     location: location?.trim() || null,
     employerJobId,
+    employerKey: identity.official.employerKey ?? null,
     officialUrl: normalizedUrl,
     portalFamily,
     mode,
@@ -176,13 +181,13 @@ export function transition(application, event, options = {}) {
       break;
     case 'RESUME_APPROVED':
       requireState(next, ['resume-review-required'], event.type);
-      if (eventPayload.candidateId !== next.candidateId) throw new Error('Gate 1 candidateId 不匹配');
-      requireHash(eventPayload.resumeVersionSha, 'resumeVersionSha');
-      if (eventPayload.resumeVersionSha.toLowerCase() !== next.resumeVersionSha) throw new Error('Gate 1 的 resumeVersionSha 已漂移');
+      if (event.actor !== 'user') throw new Error('Gate 1 需要独立用户确认');
       next.gate1 = {
         approvedResumeSha: next.resumeVersionSha,
-        approvedAt: eventPayload.approvedAt || new Date().toISOString(),
-        actor: 'user'
+        approvedAt: new Date().toISOString(),
+        actor: 'user',
+        manifest: eventPayload.manifest,
+        confirmation: validateReviewConfirmation(next, 'resume', eventPayload.manifest, eventPayload.confirmation)
       };
       next.state = 'account-registration-required';
       break;
@@ -260,6 +265,8 @@ export function transition(application, event, options = {}) {
       break;
     case 'SUBMIT_APPROVED': {
       requireState(next, ['submit-review-required'], event.type);
+      if (event.actor !== 'user') throw new Error('Gate 2 需要独立用户确认');
+      if (!next.gate1?.confirmation) throw new Error('旧 Gate 1 需要 reopen-review 后重新确认');
       const manifest = eventPayload.manifest;
       assertArtifactLock(next);
       if (!manifest || manifest.candidateId !== next.candidateId) throw new Error('Gate 2 candidateId 不匹配');
@@ -269,8 +276,9 @@ export function transition(application, event, options = {}) {
       if (manifest.artifactManifestSha !== next.artifactManifestSha) throw new Error('Gate 2 artifactManifestSha 不匹配');
       if (manifest.formSnapshotSha !== next.formSnapshotSha) throw new Error('Gate 2 formSnapshotSha 不匹配');
       if (manifest.stateVersion !== next.stateVersion) throw new Error('Gate 2 stateVersion 已漂移');
-      if (!Number.isFinite(Date.parse(manifest.expiresAt)) || Date.parse(manifest.expiresAt) <= Date.now()) throw new Error('Gate 2 manifest 已过期');
-      next.gate2 = { ...manifest, approvedAt: new Date().toISOString(), actor: 'user' };
+      requireButtonLabel(manifest.finalButtonLabel);
+      const confirmation = validateReviewConfirmation(next, 'submit', manifest, eventPayload.confirmation);
+      next.gate2 = { ...manifest, confirmation, approvedAt: new Date().toISOString(), actor: 'user' };
       next.state = 'submit-authorized';
       break;
     }
@@ -293,6 +301,10 @@ export function transition(application, event, options = {}) {
         if (next.mode === 'semi-auto' && (!Number.isFinite(Date.parse(binding.expiresAt)) || Date.parse(binding.expiresAt) <= Date.now())) {
           throw new Error('Gate 2 manifest 已过期');
         }
+        if (next.mode === 'semi-auto' && (!next.gate1?.confirmation || !binding.confirmation
+          || binding.confirmation.reviewSha256 !== binding.reviewSha256)) {
+          throw new Error('旧审批需要 reopen-review 后重新确认');
+        }
       }
       if (eventPayload.candidateId !== next.candidateId) throw new Error('submit candidateId 不匹配');
       if (eventPayload.resumeVersionSha !== next.resumeVersionSha) throw new Error('submit resumeVersionSha 不匹配');
@@ -307,15 +319,34 @@ export function transition(application, event, options = {}) {
       break;
     case 'OFFICIAL_SUCCESS':
       requireState(next, ['submitting'], event.type);
-      if (eventPayload.officialReceiptVerified !== true) throw new Error('必须验证官方成功回执');
+      next.officialReceipt = validateSubmissionReceipt(next, eventPayload.receipt);
       next.state = 'submitted-verified';
       next.terminal = true;
       break;
     case 'OFFICIAL_SUCCESS_RECONCILE':
       requireState(next, ['unknown-submit-state-no-repeat'], event.type);
-      if (eventPayload.officialReceiptVerified !== true) throw new Error('reconcile 必须有官方成功回执');
+      next.officialReceipt = validateSubmissionReceipt(next, eventPayload.receipt);
       next.state = 'submitted-verified';
       next.terminal = true;
+      break;
+    case 'REOPEN_REVIEW':
+      requireState(next, ['account-registration-required', 'form-staging', 'submit-review-required',
+        'submit-authorized', 'submit-authorized-by-policy'], event.type);
+      if (next.schemaVersion < 2 || next.submitAttemptCount !== 0 || next.submitIntent) {
+        throw new Error('不能重开已消费提交权限或旧 schema 的审批');
+      }
+      next.answerSnapshotSha = null;
+      next.artifactManifestSha = null;
+      next.artifactLock = null;
+      next.formSnapshotSha = null;
+      next.gate2 = null;
+      next.policySubmitBinding = null;
+      if (next.mode === 'semi-auto' && !next.gate1?.confirmation) {
+        next.gate1 = null;
+        next.state = 'resume-review-required';
+      } else {
+        next.state = next.state === 'account-registration-required' ? next.state : 'form-staging';
+      }
       break;
     case 'SUBMIT_UNKNOWN':
       requireState(next, ['submitting'], event.type);
@@ -358,27 +389,45 @@ export function transition(application, event, options = {}) {
     actor: event.actor || 'codex',
     createdAt: now
   };
+  if (['RESUME_APPROVED', 'SUBMIT_APPROVED'].includes(event.type)) receipt.reviewSha256 = eventPayload.manifest.reviewSha256;
+  if (['OFFICIAL_SUCCESS', 'OFFICIAL_SUCCESS_RECONCILE'].includes(event.type)) receipt.officialReceiptSha256 = next.officialReceipt.receiptSha256;
+  if (next.candidateIdentity?.matchKeys) {
+    receipt.officialUrlMatchSha256 = next.candidateIdentity.matchKeys.officialUrl;
+    receipt.officialRequisitionMatchSha256 = next.candidateIdentity.matchKeys.officialRequisition;
+    const official = next.candidateIdentity.official;
+    receipt.legacyRequisitionMatchSha256 = official.normalizedRequisitionId
+      ? createCandidateIdV2({ officialUrl: next.officialUrl, employerJobId: official.requisitionId }) : null;
+    receipt.officialEmployerKeySha256 = official.employerKey ? sha256(official.employerKey) : null;
+  }
   next.events.push(receipt);
   next.stateVersion += 1;
   next.updatedAt = now;
   return { application: next, receipt };
 }
 
-export function buildSubmitReviewManifest(application, { finalButtonLabel, expiresInMinutes = 30 } = {}) {
+function requireButtonLabel(label) {
+  if (typeof label !== 'string' || !label.trim() || label.length > 200 || /[\u0000-\u001f\u007f]/.test(label)) {
+    throw new Error('finalButtonLabel 必须是有效的单行按钮名称');
+  }
+  rejectSecretValue('final-button-label', label);
+}
+
+export function buildResumeReviewManifest(application, { expiresInMinutes = 30 } = {}) {
+  if (application.state !== 'resume-review-required') throw new Error('只有 resume-review-required 可生成 Gate 1 manifest');
+  requireHash(application.resumeVersionSha, 'resumeVersionSha');
+  return reviewManifest(application, 'resume', expiresInMinutes);
+}
+
+export function buildSubmitReviewManifest(application, { finalButtonLabel = 'Submit application', expiresInMinutes = 30 } = {}) {
   if (application.state !== 'submit-review-required') throw new Error('只有 submit-review-required 可生成 Gate 2 manifest');
   requireHash(application.resumeVersionSha, 'resumeVersionSha');
   requireHash(application.formSnapshotSha, 'formSnapshotSha');
   assertArtifactLock(application);
-  if (!Number.isFinite(expiresInMinutes) || expiresInMinutes <= 0) throw new Error('expiresInMinutes 必须为正数');
-  return {
-    candidateId: application.candidateId,
-    officialUrlHash: sha256(application.officialUrl),
-    resumeVersionSha: application.resumeVersionSha,
+  requireButtonLabel(finalButtonLabel);
+  return reviewManifest(application, 'submit', expiresInMinutes, {
     answerSnapshotSha: application.answerSnapshotSha,
     artifactManifestSha: application.artifactManifestSha,
     formSnapshotSha: application.formSnapshotSha,
-    finalButtonLabel: finalButtonLabel || 'Submit application',
-    stateVersion: application.stateVersion,
-    expiresAt: new Date(Date.now() + expiresInMinutes * 60_000).toISOString()
-  };
+    finalButtonLabel
+  });
 }

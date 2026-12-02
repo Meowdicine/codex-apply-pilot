@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Meowdicine/codex-apply-pilot/schemas/candidate-identity.schema.json",
-  "title": "Apply Pilot canonical candidate identity v2",
+  "title": "Apply Pilot canonical candidate identity",
   "type": "object",
   "required": ["schemaVersion", "identityVersion", "candidateId", "official", "labels", "matchKeys"],
   "properties": {
-    "schemaVersion": { "const": 2 },
-    "identityVersion": { "const": 2 },
+    "schemaVersion": { "enum": [2, 3] },
+    "identityVersion": { "enum": [2, 3] },
     "candidateId": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
     "official": {
       "type": "object",
@@ -15,7 +15,8 @@
         "host": { "type": "string", "minLength": 1 },
         "normalizedUrl": { "type": "string", "pattern": "^https://" },
         "requisitionId": { "type": ["string", "null"] },
-        "normalizedRequisitionId": { "type": ["string", "null"] }
+        "normalizedRequisitionId": { "type": ["string", "null"] },
+        "employerKey": { "type": ["string", "null"], "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$" }
       },
       "additionalProperties": false
     },
@@ -35,6 +36,13 @@
       "additionalProperties": false
     }
   },
+  "allOf": [
+    {
+      "if": { "properties": { "identityVersion": { "const": 3 } } },
+      "then": { "properties": { "schemaVersion": { "const": 3 }, "official": { "required": ["employerKey"] } } },
+      "else": { "properties": { "schemaVersion": { "const": 2 }, "official": { "not": { "required": ["employerKey"] } } } }
+    }
+  ],
   "$defs": {
     "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
     "label": {

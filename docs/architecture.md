@@ -23,7 +23,7 @@ Apply Pilot 把“规则是什么”“现在运行到哪里”“某个候选�
 - **Codex skills**：按初始化、简历、半自动和全自动任务选择流程。
 - **Local CLI/state store**：原子写 JSON、追加回执、校验 schema 和状态版本。
 - **Questionnaire**：保存已核验、可过期、可限制自动填写的答案。
-- **Candidate integrity**：在执行前做 terminal-first preflight，并锁定 identity v2、candidate answers 与 artifacts。
+- **Candidate integrity**：在执行前做 terminal-first preflight，并锁定岗位身份、候选答案、已填表单和附件。
 - **Resume catalog**：登记不可变基准及其 artifact hash。
 - **Application state machine**：候选绑定、Gate、intent、提交和 no-repeat。
 - **Readiness evaluator**：判断全自动是否成熟；不直接扩大权限。
